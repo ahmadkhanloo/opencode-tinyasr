@@ -1,0 +1,25 @@
+name: Windows release check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows x64 release
+        shell: pwsh
+        run: .\scripts\package-release.ps1
+      - name: Test installation and download an additional language
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem dist -Filter '*-windows-x64.zip'
+          python tests/smoke-release.py $archive.FullName --download-language en
