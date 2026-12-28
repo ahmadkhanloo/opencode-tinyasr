@@ -24,10 +24,10 @@ files = [
     for name in (
         "README.md", "LICENSE", "install.ps1", "plugin.toml", "init.js",
         "engine.js", "catalog.js", "Cargo.toml", "Cargo.lock",
-        "models/fa.tzf.gz", "models/silero_vad.onnx.gz",
+        "models/fa.tzf.gz", "models/silero_vad.onnx.gz", "models/tinylid.bin.gz", "models/tinypar.tpar.gz",
     )
 ]
-for folder in ("src", "tests", "scripts", "licenses", "vendor/tinyasr", "vendor/crates"):
+for folder in ("src", "tests", "scripts", "docs", "licenses", "vendor/tinyasr", "vendor/crates"):
     source = root / folder
     if not source.is_dir():
         raise FileNotFoundError(source)

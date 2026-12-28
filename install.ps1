@@ -18,7 +18,7 @@ if (!(Test-Path -LiteralPath $engine)) {
 }
 
 New-Item -ItemType Directory -Force -Path $plugin,$models | Out-Null
-foreach ($name in @('fa.tzf.gz', 'silero_vad.onnx.gz')) {
+foreach ($name in @('fa.tzf.gz', 'silero_vad.onnx.gz', 'tinylid.bin.gz', 'tinypar.tpar.gz')) {
     $bundled = Join-Path $PSScriptRoot "models\$name"
     if (Test-Path -LiteralPath $bundled) {
         Copy-Item -LiteralPath $bundled -Destination $models
@@ -28,6 +28,8 @@ Copy-Item -LiteralPath $engine -Destination $data
 $installedEngine = Join-Path $data 'opencode-tinyasr.exe'
 & $installedEngine install fa
 if ($LASTEXITCODE -ne 0) { throw 'Persian model setup failed.' }
+& $installedEngine install-extras
+if ($LASTEXITCODE -ne 0) { throw 'Language detection and paragraph model setup failed.' }
 
 foreach ($name in @('init.js','engine.js','catalog.js','plugin.toml')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $plugin
