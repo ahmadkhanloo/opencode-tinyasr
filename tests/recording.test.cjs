@@ -73,7 +73,7 @@ function setup(native = false) {
     }),
     "./engine.js": () => {
       spawned++;
-      return { close() {}, submit(bytes, done) { submit = done; },
+      return { close() {}, busy: () => Boolean(submit), submit(bytes, done) { submit = done; },
         startPreview(options, show) { previewOptions = options; showPreview = show; },
         pushPreview(bytes) { chunks.push(Array.from(bytes)); } };
     },
@@ -99,7 +99,7 @@ function setup(native = false) {
     settingsRefreshes: () => settingsRefreshes,
     toolbarRefreshes: () => toolbarRefreshes,
     route: value => { route = value; onRouteChange(); },
-    result: value => submit(value),
+    result: value => { const done = submit; submit = undefined; done(value); },
     inserted,
     ghost,
     chunks,
@@ -245,7 +245,7 @@ test("native recording stops on navigation, keeps the result and clears preview"
   assert.equal(app.stops(), 1);
   assert.equal(app.ghost.at(-1), "");
   await new Promise(resolve => setImmediate(resolve));
-  const next = app.render().onPress();
+  const next = app.render()[0].onPress();
   app.ready();
   await next;
   app.result({ text: "اول", language: "fa" });
@@ -255,6 +255,29 @@ test("native recording stops on navigation, keeps the result and clears preview"
   app.route("first");
   app.route("first");
   assert.deepEqual(app.inserted, ["اول"]);
+});
+
+test("native spinner follows microphone and transcription without blocking the next recording", async () => {
+  const app = setup(true);
+  const opening = app.render().onPress();
+  assert.equal(app.render()[1].text, "Opening mic…");
+  assert.equal(app.render()[1].loading, true);
+  app.ready();
+  await opening;
+  assert.equal(app.render()[0].label, "Stop");
+  assert.equal(app.render()[0].loading, false);
+  const stopping = app.render()[0].onPress();
+  assert.equal(app.render().text, "Stopping…");
+  assert.equal(app.render().loading, true);
+  await stopping;
+  const [button, status] = app.render();
+  assert.equal(button.label, "Dictate");
+  assert.equal(button.disabled, false);
+  assert.equal(button.loading, false);
+  assert.equal(status.text, "Transcribing…");
+  assert.equal(status.loading, true);
+  app.result({ text: "سلام", language: "fa" });
+  assert.equal(app.render().label, "Dictate");
 });
 
 test("native main button cancels a pending open without cancelling its successor", async () => {

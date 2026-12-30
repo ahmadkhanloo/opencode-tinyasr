@@ -120,7 +120,11 @@ module.exports = plugin.defineWindow((ctx) => {
       engine = null;
       if (nativeCapture) {
         if (active) { clearPreview(active); active.preview = null; }
-        if (!disposed) toast.Error('OpenCode TinyASR', message);
+        if (!disposed) {
+          toolbar.Refresh();
+          settings.Refresh();
+          toast.Error("OpenCode TinyASR", message);
+        }
       } else fail(message);
     }, task);
     return engine;
@@ -471,15 +475,24 @@ module.exports = plugin.defineWindow((ctx) => {
       const starting = active?.phase === "starting";
       const recording = active?.phase === "recording";
       const busy = installing || captureBusy || Boolean(active && !recording && !starting);
+      // OpenCode disables loading buttons. Keep the primary action clickable.
+      const withSpinner = (action, text) => ui.row({ gap: 4, align: "center" }, [
+        action,
+        ui.button({ text, label: text, size: "small", variant: "ghost", loading: true, disabled: true }),
+      ]);
+      if (starting && nativeCapture) return withSpinner(ui.button({
+        text: "Cancel", label: "Cancel microphone startup", size: "small", variant: "ghost",
+        disabled: false, loading: false, onPress: cancel,
+      }), "Opening mic…");
       const title = recording ? "Stop" : captureBusy ? "Stopping…" : active?.phase === "decoding" ? "Transcribing…" :
         starting ? "Opening mic…" : installing ? "Installing…" : "Dictate";
       const button = ui.button({
-        icon: recording ? "stop" : "waveform", text: props.compact && !starting ? undefined : title,
+        icon: recording ? "stop" : "waveform", text: props.compact && !starting && !busy ? undefined : title,
         label: title, help: recording ? "Stop and insert text" : "OpenCode TinyASR · " + selectedLabel(),
         size: "small", variant: recording ? "danger" : "ghost",
-        disabled: busy, loading: starting && !nativeCapture, onPress: recording ? stop : starting ? cancel : start,
+        disabled: busy, loading: starting || busy, onPress: recording ? stop : starting ? cancel : start,
       });
-      if (!active) return engine?.busy?.() ? ui.row({ gap: 4 }, [button, ui.text("Transcribing�", { size: 12 })]) : button;
+      if (!active) return !busy && engine?.busy?.() ? withSpinner(button, "Transcribing…") : button;
       return ui.row({ gap: 4, align: "center" }, [
         button,
         ui.button({ text: "Cancel", size: "small", variant: "ghost", onPress: cancel }),
