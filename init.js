@@ -60,7 +60,7 @@ module.exports = plugin.defineWindow((ctx) => {
     listingDevices = true;
     settings.Refresh();
     try {
-      devices = await audio.ListInputDevicesAsync();
+      devices = nativeCapture ? await nativeCapture.list() : await audio.ListInputDevicesAsync();
       deviceListFailed = false;
     } catch {
       deviceListFailed = true;
@@ -86,7 +86,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function clearPreview(task) {
     task?.chunkConnection?.Disconnect();
-    if (task?.chunkConnection) composer.ClearGhostText();
+    if (task?.chunkConnection || task?.preview) composer.ClearGhostText?.();
     if (task) task.chunkConnection = null;
   }
 
@@ -99,9 +99,9 @@ module.exports = plugin.defineWindow((ctx) => {
     if (task?.weakInput) clearTimeout(task.weakInput);
     task?.levelConnection?.Disconnect();
     const streaming = Boolean(task?.chunkConnection);
+    if (task?.capture) nativeCapture.cancel();
+    else if (task?.mic) task.mic.Cancel();
     clearPreview(task);
-    if (task?.mic) task.mic.Cancel();
-    if (task?.capture) nativeCapture?.cancel();
     if (streaming || task?.phase === "decoding") clearEngine();
     if (!disposed) toolbar.Refresh();
   }
@@ -118,7 +118,10 @@ module.exports = plugin.defineWindow((ctx) => {
     engineKey = task.engineKey;
     engine = createEngine(process, program, task.language, message => {
       engine = null;
-      fail(message);
+      if (nativeCapture) {
+        if (active) { clearPreview(active); active.preview = null; }
+        if (!disposed) toast.Error('OpenCode TinyASR', message);
+      } else fail(message);
     }, task);
     return engine;
   }
@@ -218,24 +221,71 @@ module.exports = plugin.defineWindow((ctx) => {
       if (active === task && task.phase === "starting") { nativeCapture.cancel(); active = null; toolbar.Refresh(); }
     }, 10000);
     try {
-      const mic = await nativeCapture.start(microphone.Get(), {
-        chunk: bytes => { if (active === task && task.phase === "recording") getEngine(task).pushPreview(bytes); },
-        level: value => { task.level = Math.round(Math.sqrt(Math.max(0, Math.min(1, value))) * 12); toolbar.Refresh(); },
-        failed: () => { if (active === task) { active = null; toolbar.Refresh(); } },
+      await nativeCapture.start(microphone.Get(), {
+        chunk(bytes) {
+          if (active !== task || !task.preview) return;
+          try { task.preview.pushPreview(bytes); }
+          catch { clearPreview(task); task.preview = null; }
+        },
+        level(value) {
+          if (active !== task) return;
+          const level = Math.round(Math.sqrt(Math.max(0, Math.min(1, value))) * 12);
+          task.peak = Math.max(task.peak || 0, value);
+          if (task.level === level && !task.quiet) return;
+          if (task.peak >= 0.008) task.quiet = false;
+          task.level = level;
+          toolbar.Refresh();
+        },
+        failed() {
+          if (active !== task) return;
+          active = null;
+          clearTimeout(task.opening);
+          clearTimeout(task.weakInput);
+          clearPreview(task);
+          toolbar.Refresh();
+          toast.Error("OpenCode TinyASR", "Check microphone access and reselect the input in Settings.");
+        },
+        ended(bytes) {
+          if (active === task) void nativeStop(bytes);
+        },
       });
-      if (active !== task) { nativeCapture.cancel(); return; }
-      clearTimeout(task.opening); task.opening = null;
-      task.mic = mic; task.phase = "recording"; toolbar.Refresh();
-      if (!task.auto && typeof composer.SetGhostText === "function") {
-        const worker = getEngine(task); worker.startPreview(task.options, text => {
-          if (active !== task || task.route !== routeKey()) return;
-          if (text) composer.SetGhostText(text, { kind: "status" }); else composer.ClearGhostText();
-        });
+    } catch {
+      if (active === task) {
+        active = null;
+        clearTimeout(task.opening);
+        toolbar.Refresh();
+        toast.Error("OpenCode TinyASR", "Could not start recording.");
       }
-    } catch { if (active === task) { active = null; toolbar.Refresh(); } }
+      return;
+    }
+    if (active !== task) return;
+    clearTimeout(task.opening);
+    task.phase = "recording";
+    task.weakInput = setTimeout(() => {
+      if (active === task && !task.hasPreview && !(task.peak >= 0.008)) {
+        task.quiet = true;
+        toolbar.Refresh();
+      }
+    }, 3000);
+    toolbar.Refresh();
+    if (typeof composer.SetGhostText !== "function") return;
+    try {
+      task.preview = getEngine(task);
+      task.preview.startPreview(task.options, text => {
+        if (active !== task || task.route !== routeKey()) return;
+        task.hasPreview = Boolean(text);
+        if (text) {
+          if (task.quiet) { task.quiet = false; toolbar.Refresh(); }
+          composer.SetGhostText(text, { kind: "status" });
+        } else composer.ClearGhostText();
+      });
+    } catch { task.preview = null; }
   }
 
   function deliver(task, result) {
+    if (disposed) return;
+    settings.Refresh();
+    toolbar.Refresh();
     const target = task.route === routeKey() && composer.Active();
     if (!target) { const list = pendingResults.get(task.route) || []; list.push({ task, result }); pendingResults.set(task.route, list); return; }
     if (!result.text.trim()) return toast.Info("OpenCode TinyASR", "No speech detected.");
@@ -246,15 +296,22 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  async function nativeStop() {
+  async function nativeStop(completed) {
     const task = active;
     if (!task || task.phase !== "recording" || !nativeCapture) return;
-    clearPreview(task); task.phase = "decoding"; active = null; captureBusy = true; toolbar.Refresh();
+    const stopped = completed instanceof Uint8Array ? completed : nativeCapture.stop();
+    active = null;
+    captureBusy = true;
+    clearTimeout(task.weakInput);
+    clearPreview(task);
+    toolbar.Refresh();
     try {
-      const bytes = await nativeCapture.stop();
+      const bytes = await stopped;
+      if (disposed) return;
       captureBusy = false; toolbar.Refresh();
       if (!bytes.length) return toast.Error("OpenCode TinyASR", "No audio was captured. Check the input device.");
       getEngine(task).submit(bytes, result => deliver(task, result), task.options);
+      toolbar.Refresh();
     } catch { captureBusy = false; toolbar.Refresh(); toast.Error("OpenCode TinyASR", "Could not read the recording."); }
   }
 
@@ -308,7 +365,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function install() {
-    if (installing || active) return;
+    if (installing || active || captureBusy || engine?.busy?.()) return;
     installing = true;
     const requested = choice;
     settings.Refresh();
@@ -334,6 +391,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   function setOption(option, checked) {
+    if ((option === autoLanguage || option === paragraphs) && (active || captureBusy || engine?.busy?.())) {
+      toast.Info("OpenCode TinyASR", "Finish dictation before changing model options.");
+      settings.Refresh();
+      return;
+    }
     option.Set(Boolean(checked));
     if (option === timings && !checked) timingEditor.SetText("");
     settings.Refresh();
@@ -353,7 +415,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.text("Active: " + selectedLabel(), { size: 13 }),
       ui.select({
         w: "full", value: choice.value, options: languages.map(item => ({value: item.value, label: item.label})),
-        disabled: installing || Boolean(active),
+        disabled: installing || captureBusy || Boolean(active) || Boolean(engine?.busy?.()),
         onChange: event => {
           const option = languages.find(item => item.value === event.value);
           if (option) choice = option;
@@ -363,7 +425,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.text("Model size: " + Math.round(choice.size / 1000000) + " MB. Installed models work offline.",
         { size: 12, wrap: true, color: "text-weak" }),
       ui.button({ text: installing ? "Installing…" : "Install and use", variant: "primary",
-        disabled: installing || Boolean(active), loading: installing, onPress: install }),
+        disabled: installing || captureBusy || Boolean(active) || Boolean(engine?.busy?.()), loading: installing, onPress: install }),
       ui.checkbox({
         text: "Automatically detect the language",
         description: "Use installed model packs. Short or uncertain recordings use the selected language.",
@@ -415,9 +477,9 @@ module.exports = plugin.defineWindow((ctx) => {
         icon: recording ? "stop" : "waveform", text: props.compact && !starting ? undefined : title,
         label: title, help: recording ? "Stop and insert text" : "OpenCode TinyASR · " + selectedLabel(),
         size: "small", variant: recording ? "danger" : "ghost",
-        disabled: busy, loading: starting, onPress: recording ? stop : starting ? cancel : start,
+        disabled: busy, loading: starting && !nativeCapture, onPress: recording ? stop : starting ? cancel : start,
       });
-      if (!active) return button;
+      if (!active) return engine?.busy?.() ? ui.row({ gap: 4 }, [button, ui.text("Transcribing�", { size: 12 })]) : button;
       return ui.row({ gap: 4, align: "center" }, [
         button,
         ui.button({ text: "Cancel", size: "small", variant: "ghost", onPress: cancel }),
@@ -432,6 +494,7 @@ module.exports = plugin.defineWindow((ctx) => {
       else cancel();
     }
     flushPending();
+    setTimeout(() => { if (!disposed) flushPending(); }, 150);
     if (timingEditor.Text()) {
       timingEditor.SetText("");
       settings.Refresh();

@@ -14,6 +14,7 @@ module.exports = function createEngine(process, program, language, onError, opti
   let pending = null;
   const queue = [];
   let preview = null;
+  let previewOwner = null;
   let deadline = setTimeout(() => fail("The speech engine did not finish loading."), 15000);
 
   function close() {
@@ -59,7 +60,7 @@ module.exports = function createEngine(process, program, language, onError, opti
   }
 
   function sendPreview() {
-    if (!ready || !preview || preview.inFlight || !preview.size) return;
+    if (!ready || !preview || previewOwner || !preview.size) return;
     if (!preview.started) {
       preview.started = true;
       const options = encodeOptions(preview.options);
@@ -68,7 +69,7 @@ module.exports = function createEngine(process, program, language, onError, opti
     const { chunks, size } = preview;
     preview.chunks = [];
     preview.size = 0;
-    preview.inFlight = true;
+    previewOwner = preview;
     previewFrame(0xfffffffe, chunks, size);
   }
 
@@ -106,11 +107,12 @@ module.exports = function createEngine(process, program, language, onError, opti
         try { result = JSON.parse(line); }
         catch { return fail("Invalid response from the speech engine."); }
         if (result && Object.prototype.hasOwnProperty.call(result, "preview")) {
-          if (preview) {
-            preview.inFlight = false;
+          const owner = previewOwner;
+          previewOwner = null;
+          if (preview && owner === preview) {
             if (preview.started && typeof result.preview === "string") preview.show(result.preview);
-            sendPreview();
           }
+          sendPreview();
           continue;
         }
         if (!pending) continue;
@@ -128,8 +130,9 @@ module.exports = function createEngine(process, program, language, onError, opti
   worker.Exited.Connect(() => fail("The speech engine stopped. Check the selected model in Settings."));
   return {
     close,
+    busy: () => Boolean(pending || queue.length),
     startPreview(options, show) {
-      preview = { options, show, chunks: [], size: 0, inFlight: false, started: false };
+      preview = { options, show, chunks: [], size: 0, started: false };
     },
     pushPreview(bytes) {
       if (!preview) return;

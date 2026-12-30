@@ -3,7 +3,8 @@ const { readFileSync } = require("node:fs");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-function setup() {
+function setup(native = false) {
+  let callbacks, ready, stopCount = 0;
   let slot;
   let page;
   let microphone;
@@ -26,6 +27,7 @@ function setup() {
   const preferences = new Map();
   const scheduled = new Map();
   const services = {
+    Process: native ? { Spawn() {} } : undefined,
     App: {
       PluginDataDir: () => "local", Route: () => ({ kind: "session", sessionId: route }),
       RouteChanged: { Connect(fn) { onRouteChange = fn; } },
@@ -59,6 +61,16 @@ function setup() {
       progressBar: props => props, text: text => text, field: props => props,
       select: props => props, checkbox: props => props,
     },
+    "./capture.js": () => ({
+      list: async () => [{ id: "wasapi:1", name: "Native" }],
+      start(device, handlers) {
+        callbacks = handlers;
+        captureOptions = { deviceId: device };
+        return new Promise(resolve => { ready = resolve; });
+      },
+      cancel() { cancelled++; },
+      stop() { stopCount++; return Promise.resolve(new Uint8Array([1, 0])); },
+    }),
     "./engine.js": () => {
       spawned++;
       return { close() {}, submit(bytes, done) { submit = done; },
@@ -73,6 +85,7 @@ function setup() {
     clearTimeout: delay => scheduled.delete(delay),
   });
   return {
+    ready: () => ready(), nativeChunk: () => callbacks.chunk(new Uint8Array([1,0])), stops: () => stopCount,
     render: () => slot.render(null, { compact: true }),
     openMic: (streaming = false) => microphone({
       Cancel: () => { cancelled++; },
@@ -138,7 +151,7 @@ test("a stalled microphone returns the toolbar to Dictate and discards a late ca
   assert.equal(app.cancelled(), 1);
 });
 
-test("the selected microphone drives the live meter and changing sessions discards the result", async () => {
+test("legacy host fallback discards results on navigation", async () => {
   const app = setup();
   await new Promise(resolve => setImmediate(resolve));
   const device = app.renderSettings().flat().find(control =>
@@ -214,4 +227,48 @@ test("the Persian preset is opt-in and weak input clears on speech", async () =>
   assert.ok(!app.render().includes("Low input"));
   app.render()[1].onPress();
   assert.equal(app.scheduled.has(3000), false);
+});
+
+test("native recording stops on navigation, keeps the result and clears preview", async () => {
+  const app = setup(true);
+  await new Promise(resolve => setImmediate(resolve));
+  app.renderSettings().flat().find(x => x?.options?.some(o => o.value === "wasapi:1"))
+    .onChange({ value: "wasapi:1" });
+  const opening = app.render().onPress();
+  assert.equal(app.device(), "wasapi:1");
+  app.ready();
+  await opening;
+  app.nativeChunk();
+  app.preview("موقت");
+  assert.equal(app.ghost.at(-1), "موقت");
+  app.route("other");
+  assert.equal(app.stops(), 1);
+  assert.equal(app.ghost.at(-1), "");
+  await new Promise(resolve => setImmediate(resolve));
+  const next = app.render().onPress();
+  app.ready();
+  await next;
+  app.result({ text: "اول", language: "fa" });
+  assert.deepEqual(app.inserted, []);
+  app.render()[1].onPress();
+  assert.equal(app.cancelled(), 1);
+  app.route("first");
+  app.route("first");
+  assert.deepEqual(app.inserted, ["اول"]);
+});
+
+test("native main button cancels a pending open without cancelling its successor", async () => {
+  const app = setup(true);
+  for (let i = 0; i < 100; i++) {
+    const opening = app.render().onPress();
+    const button = app.render()[0];
+    assert.equal(button.disabled, false);
+    assert.equal(button.loading, false);
+    button.onPress();
+    app.ready();
+    await opening;
+    assert.equal(app.render().label, "Dictate");
+  }
+  assert.equal(app.cancelled(), 100);
+  assert.equal(app.spawned(), 0);
 });

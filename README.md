@@ -24,9 +24,9 @@ Audio stays on the device. The plugin keeps a small local capture helper ready, 
 
 ### Live preview
 
-The independent helper supplies live chunks while recording, so stock OpenCode can show temporary text without waiting for **Stop**. A patched host exposing `AudioCaptureHandle.Chunks` is still supported for compatibility. See [Preview host](docs/preview-host.md) for the optional host patch.
+The local recorder feeds live audio to the preview decoder. No host patch is required. Preview uses the selected language. Automatic language detection runs on the full recording after **Stop**. The preview is temporary and may lag behind speech.
 
-With the patched host, select a language manually and click **Dictate** to see temporary text in the composer. **Stop** inserts the final transcript. **Cancel** clears the preview. Auto language detection runs on the full recording after **Stop**.
+Click again while opening to cancel. Switching chats stops recording and keeps the result in memory for the original chat while the window stays open. After upgrading, reselect any previously saved non-default microphone in Settings to use its Windows device ID.
 
 ## Transcript options
 
