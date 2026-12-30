@@ -18,8 +18,6 @@ const PAR_FILE: &str = "tinypar.tpar.gz";
 const PAR_SHA: &str = "cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50";
 const MAX_BYTES: usize = 180 * SAMPLE_RATE as usize * 2;
 const MAX_OPTIONS: usize = 22_000;
-const PREVIEW_START: usize = 0xffff_ffff;
-const PREVIEW_AUDIO: usize = 0xffff_fffe;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Deserialize)]
@@ -153,6 +151,31 @@ impl Options {
     }
 }
 
+fn context_phrases<'a>(entries: &[&'a str], programming: bool) -> Vec<&'a str> {
+    let mut hints = Vec::new();
+    let mut targets = Vec::new();
+    for line in entries {
+        let hint = match line.split_once("=>") {
+            Some((spoken, written)) if programming => {
+                // Only bias the canonical pronunciation. Other aliases correct
+                // known recognition errors and must not be encouraged.
+                let target = written.trim();
+                if target.is_empty() || targets.contains(&target) {
+                    continue;
+                }
+                targets.push(target);
+                spoken.trim()
+            }
+            Some(_) => continue,
+            None => line.trim(),
+        };
+        if !hint.is_empty() && !hints.contains(&hint) {
+            hints.push(hint);
+        }
+    }
+    hints
+}
+
 fn transcribe<'a>(
     models: &Models,
     lang: &'a str,
@@ -161,11 +184,7 @@ fn transcribe<'a>(
 ) -> Result<Transcript<'a>> {
     let mut decoder = Transcription::new(models, lang, DEFAULT_BEAM)?;
     let entries = options.entries(lang);
-    let phrases: Vec<_> = entries
-        .iter()
-        .copied()
-        .filter(|line| !line.contains("=>"))
-        .collect();
+    let phrases = context_phrases(&entries, options.programming && lang == "fa");
     if !phrases.is_empty() {
         decoder.set_context_phrases(&phrases, DEFAULT_CONTEXT_SCORE);
     }
@@ -249,81 +268,6 @@ fn read_options(input: &mut impl Read, size: usize) -> Result<Options> {
     )?)?)
 }
 
-struct Preview<'a> {
-    session: tinyasr::Session<'a>,
-    aliases: glossary::Aliases,
-    committed: String,
-    previous: String,
-}
-
-impl<'a> Preview<'a> {
-    fn new(model: &'a Models, language: &str, options: &Options) -> Result<Self> {
-        let config = tinyasr::Options {
-            low_cpu: true,
-            ..Default::default()
-        };
-        let mut session = tinyasr::Session::new(model, language, config)?;
-        let phrases: Vec<_> = options
-            .phrases()
-            .into_iter()
-            .filter(|line| !line.contains("=>"))
-            .collect();
-        session.set_context_phrases(&phrases, DEFAULT_CONTEXT_SCORE);
-        Ok(Self {
-            session,
-            aliases: glossary::Aliases::new(&options.entries(language)),
-            committed: String::new(),
-            previous: String::new(),
-        })
-    }
-
-    fn push(&mut self, pcm: &[u8]) -> Option<&str> {
-        use tinyasr::Event;
-        let mut tentative = Vec::new();
-        let mut changed = false;
-        for event in self.session.push(&samples(pcm).collect::<Vec<_>>()) {
-            match event {
-                Event::Commit(mut words) => {
-                    self.aliases.apply(&mut words);
-                    Self::append(&mut self.committed, words);
-                    tentative.clear();
-                    changed = true;
-                }
-                Event::Partial { mut open, tail } => {
-                    open.extend(tail);
-                    tentative = open;
-                    changed = true;
-                }
-                Event::Replace(_) | Event::Eou { .. } => {}
-            }
-        }
-        if !changed {
-            return None;
-        }
-        let mut text = self.committed.clone();
-        self.aliases.apply(&mut tentative);
-        Self::append(&mut text, tentative);
-        // The composer shows one line of ghost text. Keep the recent words visible.
-        if let Some((start, _)) = text.char_indices().rev().nth(159) {
-            text = format!("…{}", &text[start..]);
-        }
-        if text == self.previous {
-            return None;
-        }
-        self.previous = text;
-        Some(&self.previous)
-    }
-
-    fn append(text: &mut String, words: Vec<tinyasr::Word>) {
-        for word in words {
-            if !word.join && !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&word.text);
-        }
-    }
-}
-
 fn serve(
     root: &Path,
     packs: &[Pack],
@@ -361,7 +305,6 @@ fn serve(
         None
     };
     let mut alternate: Option<(&str, Models)> = None;
-    let mut preview = None;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     writeln!(output, "READY")?;
@@ -372,24 +315,6 @@ fn serve(
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        if !legacy && first == PREVIEW_START {
-            let size = read_size(&mut input)?;
-            let options = read_options(&mut input, size)?;
-            preview = Some(Preview::new(&fallback_model, fallback, &options)?);
-            continue;
-        }
-        if !legacy && first == PREVIEW_AUDIO {
-            let size = read_size(&mut input)?;
-            if size % 2 != 0 {
-                return Err("Invalid preview PCM16 frame".into());
-            }
-            let pcm = read_payload(&mut input, size, MAX_BYTES)?;
-            let text = preview.as_mut().and_then(|state| state.push(&pcm));
-            writeln!(output, "{}", serde_json::json!({ "preview": text }))?;
-            output.flush()?;
-            continue;
-        }
-        preview = None;
         let (options, size) = if legacy {
             (Options::default(), first)
         } else {
@@ -435,6 +360,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn programming_bias_excludes_misrecognitions_and_duplicate_hints() {
+        let lines = [
+            "custom",
+            "custom",
+            "فست ای پی آی => FastAPI",
+            "فصلی پی آی => FastAPI",
+        ];
+        assert_eq!(context_phrases(&lines, false), ["custom"]);
+        assert_eq!(context_phrases(&lines, true), ["custom", "فست ای پی آی"]);
+    }
+
+    #[test]
     fn persian_programming_is_optional_and_respects_custom_aliases() {
         let mut options = Options::default();
         assert!(options.entries("fa").is_empty());
@@ -474,6 +411,23 @@ fn main() -> Result<()> {
     let packs: Vec<Pack> = serde_json::from_str(catalog)?;
     match command.as_str() {
         "capture" => capture::run(),
+        "devices" => {
+            println!("{}", serde_json::to_string(&capture::devices()?)?);
+            Ok(())
+        }
+        "installed" => {
+            let installed: Vec<_> = packs
+                .iter()
+                .filter(|p| {
+                    model_path(&root, &p.pack)
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == p.size as u64)
+                })
+                .map(|p| &p.pack)
+                .collect();
+            println!("{}", serde_json::to_string(&installed)?);
+            Ok(())
+        }
         "install" => {
             let pack = find_pack(&packs, &language)?;
             std::fs::create_dir_all(&root)?;

@@ -1,6 +1,4 @@
 // The host starts the process asynchronously. Only READY guarantees that stdin is writable.
-const MAX_PREVIEW_BYTES = 96000; // Three seconds of 16 kHz, mono PCM16.
-
 module.exports = function createEngine(process, program, language, onError, options = {}) {
   const args = ["dictate", language];
   if (options.auto) args.push("--auto");
@@ -13,8 +11,6 @@ module.exports = function createEngine(process, program, language, onError, opti
   let buffer = "";
   let pending = null;
   const queue = [];
-  let preview = null;
-  let previewOwner = null;
   let deadline = setTimeout(() => fail("The speech engine did not finish loading."), 15000);
 
   function close() {
@@ -23,8 +19,7 @@ module.exports = function createEngine(process, program, language, onError, opti
     clearTimeout(deadline);
     pending = null;
     queue.length = 0;
-    preview = null;
-    worker.Kill();
+    try { worker.Kill(); } catch {}
   }
 
   function fail(message) {
@@ -41,36 +36,11 @@ module.exports = function createEngine(process, program, language, onError, opti
   }
 
   function write(bytes) {
-    if (worker.WriteBytes(bytes, false)) return true;
+    try {
+      if (worker.WriteBytes(bytes, false)) return true;
+    } catch {}
     fail("The speech engine could not receive the recording.");
     return false;
-  }
-
-  function previewFrame(kind, chunks, size) {
-    const frame = new Uint8Array(size + 8);
-    const header = new DataView(frame.buffer);
-    header.setUint32(0, kind, true);
-    header.setUint32(4, size, true);
-    let offset = 8;
-    for (const chunk of chunks) {
-      frame.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return write(frame);
-  }
-
-  function sendPreview() {
-    if (!ready || !preview || previewOwner || !preview.size) return;
-    if (!preview.started) {
-      preview.started = true;
-      const options = encodeOptions(preview.options);
-      if (!previewFrame(0xffffffff, [options], options.length)) return;
-    }
-    const { chunks, size } = preview;
-    preview.chunks = [];
-    preview.size = 0;
-    previewOwner = preview;
-    previewFrame(0xfffffffe, chunks, size);
   }
 
   function send() {
@@ -101,20 +71,10 @@ module.exports = function createEngine(process, program, language, onError, opti
         ready = true;
         clearTimeout(deadline);
         send();
-        sendPreview();
       } else if (ready && line) {
         let result;
         try { result = JSON.parse(line); }
         catch { return fail("Invalid response from the speech engine."); }
-        if (result && Object.prototype.hasOwnProperty.call(result, "preview")) {
-          const owner = previewOwner;
-          previewOwner = null;
-          if (preview && owner === preview) {
-            if (preview.started && typeof result.preview === "string") preview.show(result.preview);
-          }
-          sendPreview();
-          continue;
-        }
         if (!pending) continue;
         if (typeof result?.text !== "string" || typeof result.language !== "string") {
           return fail("Invalid transcript from the speech engine.");
@@ -131,25 +91,8 @@ module.exports = function createEngine(process, program, language, onError, opti
   return {
     close,
     busy: () => Boolean(pending || queue.length),
-    startPreview(options, show) {
-      preview = { options, show, chunks: [], size: 0, started: false };
-    },
-    pushPreview(bytes) {
-      if (!preview) return;
-      if (bytes.length > MAX_PREVIEW_BYTES) bytes = bytes.subarray(bytes.length - MAX_PREVIEW_BYTES);
-      preview.chunks.push(bytes);
-      preview.size += bytes.length;
-      if (preview.size > MAX_PREVIEW_BYTES) {
-        while (preview.size > MAX_PREVIEW_BYTES) preview.size -= preview.chunks.shift().length;
-        if (preview.started) preview.show("");
-        // Resume with a fresh decoder at the next acknowledgement. Stop still has the full PCM.
-        preview.started = false;
-      }
-      sendPreview();
-    },
     submit(bytes, done, options = {}) {
       if (closed) throw new Error("Engine unavailable");
-      preview = null;
       queue.push({ bytes, done, options });
       if (!pending) pending = queue.shift();
       send();

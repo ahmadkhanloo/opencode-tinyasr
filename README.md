@@ -12,32 +12,32 @@ Tested with **OpenCode Desktop 2.6.7 Stable on Windows x64**. The plugin uses th
 2. Quit OpenCode Desktop. Open PowerShell in the extracted folder and run `.\install.ps1`. The ZIP includes the engine, Persian, voice activity detection, language identification and paragraph models. The engine is built with a statically linked C runtime.
 3. Reopen OpenCode Desktop and enable **OpenCode TinyASR** when asked. It requests microphone access and permission to run the local engine.
 
-Click **Dictate** in the composer toolbar. The **Microphone level** meter responds while you speak. Click **Stop** to insert the transcript into your draft or **Cancel** to discard the recording. A single recording can last up to three minutes. Change the input under **Settings → OpenCode TinyASR → Microphone**. Click **Refresh** after plugging in a device.
+Click **Dictate** in the composer toolbar. Wait until **Stop** appears before speaking. Click **Stop** to transcribe and insert the result into your draft. The loading animation may be absent on some desktop installations. Use the adjacent waveform to start another recording. During capture, **Cancel** discards the recording. A single recording can last up to three minutes. Change the input under **Settings → OpenCode TinyASR → Microphone**. Click **Refresh** after plugging in a device.
 
 ## Languages
 
-Open **Settings → OpenCode TinyASR**, select a language or writing variant and click **Install and use**. The catalog offers 94 choices across 37 upstream packs. The first download needs access to [TelegramMessenger/TinyASR on Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR). The engine verifies the size and SHA-256 of downloaded models. Existing packs are reused and can run offline.
+Open **Settings → OpenCode TinyASR**, select a language or writing variant and click **Install and use**. Installed languages are listed first and can be selected offline with **Set default**. The catalog offers 94 choices across 37 upstream packs. The first download needs access to [TelegramMessenger/TinyASR on Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR). The engine verifies the size and SHA-256 of downloaded models. Existing packs are reused and can run offline.
 
-The selected language or writing variant is used by default. Enable **Automatically detect the language** when your installed packs offer at least two spoken languages. Short or uncertain recordings use the selected language. To use Persian as the fallback, select **Persian** and click **Install and use** again after adding another pack. When a language has more than one script, you can select the script you prefer as the fallback. Mixed-language speech uses a single recognition language for the whole recording.
+The selected language or writing variant is used by default. Enable **Automatically detect the language** when your installed packs offer at least two spoken languages. Short or uncertain recordings use the selected language. To use Persian as the fallback, select **Persian** and click **Set default** after adding another pack. When a language has more than one script, you can select the script you prefer as the fallback. Mixed-language speech uses a single recognition language for the whole recording.
 
-Audio stays on the device. The plugin keeps a small local capture helper ready, but opens the selected microphone only after **Dictate** is clicked. Audio is passed in memory to the speech engine. Model installation downloads weights from Hugging Face. This keeps recording independent from model startup and allows the next recording to begin while an earlier transcript is still queued.
+Audio stays on the device. The capture helper starts on the first click of **Dictate**. The microphone is closed between recordings. Audio is passed in memory to the speech engine. Model installation downloads weights from Hugging Face. This keeps recording independent from model startup and allows the next recording to begin while an earlier transcript is still queued.
 
-### Live preview
+### Recording
 
-The local recorder feeds live audio to the preview decoder. No host patch is required. Preview uses the selected language. Automatic language detection runs on the full recording after **Stop**. The preview is temporary and may lag behind speech.
+TinyASR opens the microphone on demand and prepares the model after capture begins. Only **Stop** or automatic completion sends the full recording to the local decoder. The composer receives only the final text.
 
-Click again while opening to cancel. Switching chats stops recording and keeps the result in memory for the original chat while the window stays open. After upgrading, reselect any previously saved non-default microphone in Settings to use its Windows device ID.
+If transcription fails or returns empty text, **Retry** reprocesses the original recording and **Discard** releases it. If the composer is unavailable, **Insert transcript** lets you retry insertion in the original chat. Pending audio and text are kept in memory only until the window closes.
+
+Click **Cancel** while opening to cancel. Switching chats stops recording and keeps the result in memory for the original chat while the window stays open. After upgrading, reselect any previously saved non-default microphone in Settings to use its Windows device ID.
 
 ## Transcript options
 
 - **Glossary** gives the model a hint for project names, people and technical terms. Add one phrase per line, up to 32 phrases of 100 characters each. Recognition depends on the active model's vocabulary.
-- **Persian programming terms** is opt-in. It maps common Persian pronunciations and recognition variants to English spellings such as `FastAPI` and `package.json` in both preview and final text. Custom aliases override an identical phrase. The preset applies only to Persian.
-- **Low input** appears after three seconds of very quiet microphone input. It clears when the signal rises or the recognizer returns text.
-- A line such as `پکیج دات جیسون => package.json` rewrites that spoken phrase in preview and final text. Add a separate alias for alternate pronunciations. Word timings cover the whole matched phrase.
+- **Persian programming terms** is opt-in. It biases recognition toward the first listed pronunciation of each term and maps common Persian pronunciations and recognition variants to English spellings such as `FastAPI` and `package.json` in the final text. Custom aliases override an identical phrase. The preset applies only to Persian.
+- A line such as `پکیج دات جیسون => package.json` rewrites that spoken phrase in the final text. Add a separate alias for alternate pronunciations.
 - **Format longer transcripts into paragraphs** uses TinyPar to add line breaks where the model finds appropriate boundaries.
-- **Show word timings for the last transcript** displays relative seconds in Settings when enabled before recording. Timings are kept in memory and cleared when you change sessions or turn the option off.
 
-If a model download fails, verify access to Hugging Face and retry. If the toolbar button is missing, verify that the plugin is enabled in **Settings → Extensions → Plugins**. If the meter stays flat, check the selected input and Windows desktop microphone access.
+If a model download fails, verify access to Hugging Face and retry. If the toolbar button is missing, verify that the plugin is enabled in **Settings → Extensions → Plugins**. If recording fails, check the selected input and Windows desktop microphone access. See the [Windows recording checks](docs/recording-checks.md).
 
 ## Build and test
 
@@ -54,7 +54,7 @@ The release ZIP includes Cargo dependencies and the models needed for an offline
 
 To build the release archive and its checksum from a checkout, run `.\scripts\package-release.ps1` with Node.js and Python 3.11 or later installed.
 
-The OpenCode Audio service owns microphone capture. The worker starts once the microphone is ready and keeps the selected model loaded. Auto mode also keeps the most recently used alternative pack warm. The Composer service inserts the transcript.
+A local Windows helper captures audio. If the helper fails before sending a start command, the default microphone can use the OpenCode Audio service. Explicit device selections never fall back to another input. The worker starts once the microphone is ready and keeps the selected model loaded. Auto mode also keeps the most recently used alternative pack warm. The Composer service inserts the transcript.
 
 ## Sources and license
 

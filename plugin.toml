@@ -1,6 +1,6 @@
 id = "opencode-tinyasr"
 name = "OpenCode TinyASR"
-version = "1.3.0"
+version = "1.4.0"
 contract = "1.22"
 entry = "init.js"
 description = "Local voice dictation for the OpenCode composer. Install and select languages in Settings. Persian is included."
@@ -17,9 +17,6 @@ name = "autoLanguage"
 
 [[stores]]
 name = "paragraphs"
-
-[[stores]]
-name = "timings"
 
 [[stores]]
 name = "glossary"

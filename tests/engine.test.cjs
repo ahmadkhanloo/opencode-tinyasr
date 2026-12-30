@@ -2,6 +2,19 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const createEngine = require("../engine.js");
 
+test("a broken stdin releases the failed worker immediately for retry", () => {
+  let output;
+  const errors = [];
+  const engine = createEngine({ Spawn: () => ({
+    Output: { Connect(fn) { output = fn; } }, Exited: { Connect() {} },
+    WriteBytes() { throw new Error("broken pipe"); }, Kill() { throw new Error("already exited"); },
+  }) }, "engine.exe", "fa", message => errors.push(message));
+  engine.submit(new Uint8Array([1, 0]), assert.fail);
+  output("stdout", "READY\n");
+  assert.equal(engine.busy(), false);
+  assert.equal(errors.length, 1);
+});
+
 test("queues audio until the host publishes stdin and reuses the loaded model", () => {
   let output;
   let writable = false;
@@ -41,39 +54,6 @@ test("queues audio until the host publishes stdin and reuses the loaded model", 
     output("stdout", '{"text":"","language":"fa"}\n');
     assert.deepEqual(writes.slice(2), [[2, 0, 0, 0, 123, 125, 2, 0, 0, 0], [1, 0]]);
     assert.deepEqual(results, [{ text: "hello", language: "en" }, { text: "", language: "fa" }]);
-  } finally {
-    engine.close();
-  }
-});
-
-test("resumes preview with recent audio after worker backpressure", () => {
-  let output;
-  const writes = [];
-  const shown = [];
-  const process = { Spawn: () => ({
-    Output: { Connect(listener) { output = listener; } },
-    Exited: { Connect() {} },
-    WriteBytes(bytes) { writes.push(Buffer.from(bytes)); return true; },
-    Kill() {},
-  }) };
-  const engine = createEngine(process, "engine.exe", "fa", assert.fail);
-  try {
-    output("stdout", "READY\n");
-    engine.startPreview({}, text => shown.push(text));
-    engine.pushPreview(new Uint8Array(1600));
-    engine.pushPreview(new Uint8Array(64000).fill(1));
-    engine.pushPreview(new Uint8Array(64000).fill(2));
-    assert.equal(writes.length, 2);
-    output("stdout", '{"preview":"stale"}\n');
-    assert.deepEqual(shown, [""]);
-    assert.equal(writes[2].readUInt32LE(0), 0xffffffff);
-    assert.equal(writes[3].readUInt32LE(0), 0xfffffffe);
-    assert.equal(writes[3].readUInt32LE(4), 64000);
-    assert.ok(writes[3].subarray(8).every(byte => byte === 2));
-    output("stdout", '{"preview":"current"}\n');
-    assert.deepEqual(shown, ["", "current"]);
-    engine.submit(new Uint8Array([5, 0, 6, 0]), () => {});
-    assert.deepEqual([...writes.at(-1)], [5, 0, 6, 0]);
   } finally {
     engine.close();
   }

@@ -30,3 +30,14 @@
 پایتون => Python
 وی اس کد => VS Code
 اوپن کد => OpenCode
+گیت هاب => GitHub
+پول ریکوئست => pull request
+ری اکت نیتیو => React Native
+نکست جی اس => Next.js
+دات نت => .NET
+سی شارپ => C#
+سی پلاس پلاس => C++
+جی سون => JSON
+ای پی آی => API
+ان پی ام => npm
+داکر کامپوز => Docker Compose

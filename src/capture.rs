@@ -24,7 +24,7 @@ enum Control {
     Exit,
 }
 
-fn devices() -> Result<Vec<serde_json::Value>> {
+pub fn devices() -> Result<Vec<serde_json::Value>> {
     Ok(cpal::default_host()
         .input_devices()?
         .filter_map(|d| {
@@ -113,10 +113,12 @@ where
     )?)
 }
 
+// Process overlapping windows aligned to the sample-rate ratio. The guard
+// samples on both sides let the low-pass filter see across block boundaries.
 struct Recorder {
     rate: u32,
     data: Vec<f32>,
-    position: f64,
+    skip: usize,
     sent: usize,
 }
 impl Recorder {
@@ -124,52 +126,55 @@ impl Recorder {
         Self {
             rate,
             data: Vec::new(),
-            position: 0.,
+            skip: 0,
             sent: 0,
         }
     }
     fn push(&mut self, input: &[f32], last: bool) -> Option<Vec<f32>> {
+        const OUT: usize = 16000;
         if self.sent >= MAX_BYTES / 2 {
             return None;
         }
         self.data.extend_from_slice(input);
-        let step = self.rate as f64 / 16_000.;
-        let mut output = Vec::new();
-        while self.position < self.data.len() as f64
-            && (last || self.position + 1. < self.data.len() as f64)
-        {
-            if self.sent + output.len() >= MAX_BYTES / 2 {
-                break;
-            }
-            let i = self.position.floor() as usize;
-            let frac = self.position - i as f64;
-            let a = self.data[i];
-            let b = self.data.get(i + 1).copied().unwrap_or(a);
-            output.push(a + (b - a) * frac as f32);
-            self.position += step;
+        let rate = self.rate as usize;
+        let (mut a, mut b) = (rate, OUT);
+        while b != 0 {
+            (a, b) = (b, a % b);
         }
-        let drop = (self.position.floor() as usize).saturating_sub(1);
-        if drop > 0 {
+        let unit = rate / a;
+        let guard = (16 * rate.div_ceil(OUT)).div_ceil(unit) * unit;
+        if !last && self.data.len() < self.skip + rate / 5 + guard {
+            return None;
+        }
+        let end = if last {
+            self.data.len()
+        } else {
+            (self.data.len() - guard) / unit * unit
+        };
+        let filtered = tinyasr::lid::resample(&self.data, self.rate, OUT as u32);
+        let from = self.skip * OUT / rate;
+        let to = (end * OUT / rate).min(from + MAX_BYTES / 2 - self.sent);
+        let frame = filtered[from..to].to_vec();
+        if !last {
+            let drop = end.saturating_sub(guard);
             self.data.drain(..drop);
-            self.position -= drop as f64;
+            self.skip = end - drop;
         }
-        self.sent += output.len();
-        (!output.is_empty()).then_some(output)
+        self.sent += frame.len();
+        (!frame.is_empty()).then_some(frame)
     }
 }
+
 fn emit(id: u64, frame: &[f32]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut data = String::with_capacity(frame.len() * 4);
-    let mut peak = 0f32;
     for sample in frame {
-        peak = peak.max(sample.abs());
         for b in ((sample.clamp(-1., 1.) * 32767.) as i16).to_le_bytes() {
-            data.push_str(&format!("{b:02x}"));
+            data.push(HEX[(b >> 4) as usize] as char);
+            data.push(HEX[(b & 15) as usize] as char);
         }
     }
-    println!(
-        "{}",
-        json!({"id":id,"event":"pcm","data":data,"level":peak.min(1.)})
-    );
+    println!("{}", json!({"id":id,"event":"pcm","data":data}));
     let _ = io::stdout().flush();
 }
 
@@ -260,6 +265,31 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_matches_whole_recording_including_tail() {
+        for rate in [8000, 16000, 44100, 48000, 96000] {
+            let audio: Vec<f32> = (0..rate + 123).map(|i| (i as f32 * 0.19).sin()).collect();
+            let mut recorder = Recorder::new(rate);
+            let mut output = Vec::new();
+            for part in audio.chunks(391) {
+                output.extend(recorder.push(part, false).unwrap_or_default());
+            }
+            output.extend(recorder.push(&[], true).unwrap_or_default());
+            assert_eq!(output, tinyasr::lid::resample(&audio, rate, 16000));
+        }
+    }
+    #[test]
+    fn downsampling_rejects_out_of_band_noise() {
+        let tone = |hz: f32| {
+            let data: Vec<_> = (0..48000)
+                .map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.).sin())
+                .collect();
+            let pcm = Recorder::new(48000).push(&data, true).unwrap();
+            pcm[100..15900].iter().map(|v| v * v).sum::<f32>() / 15800.
+        };
+        assert!(tone(1000.) > 0.48);
+        assert!(tone(12000.) < 0.0001);
+    }
     #[test]
     fn recorder_never_exceeds_limit() {
         let mut r = Recorder::new(48000);

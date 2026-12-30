@@ -15,11 +15,9 @@ module.exports = plugin.defineWindow((ctx) => {
   const microphone = store.Value("microphone", "");
   const autoLanguage = store.Value("autoLanguage", false);
   const paragraphs = store.Value("paragraphs", false);
-  const timings = store.Value("timings", false);
   const glossary = store.Value("glossary", "");
   const programming = store.Value("persianProgramming", false);
   const glossaryEditor = ctx.CreateEditor(glossary.Get());
-  const timingEditor = ctx.CreateEditor("");
   const program = app.PluginDataDir() + "/opencode-tinyasr.exe";
   const languages = [];
   for (const pack of catalog) {
@@ -31,16 +29,32 @@ module.exports = plugin.defineWindow((ctx) => {
   const selected = () => languages.find(item => item.value === preference.Get()) ||
     languages.find(item => item.value === "fa");
   let choice = selected();
+  const installed = new Set();
+  async function listInstalled() {
+    try {
+      const result = await process.RunAsync({ program, args: ["installed"], timeout: 10 });
+      if (disposed || !result.ok) return;
+      for (const pack of JSON.parse(result.stdout)) installed.add(pack);
+      settings.Refresh();
+    } catch { /* Older helpers still support Install and use. */ }
+  }
+
+  function languageOptions() {
+    const ranked = [...languages].sort((a, b) => Number(installed.has(b.pack)) - Number(installed.has(a.pack)));
+    return ranked.map(({ value, label, pack }) => ({
+      value, label: installed.has(pack) ? label + " (installed)" : label,
+    }));
+  }
   let active = null;
   let engine = null;
   let engineKey = null;
   let installing = false;
   let disposed = false;
-  const nativeCapture = process && typeof process.Spawn === "function" ? createCapture(process, program, message => {
-    if (!disposed) toast.Error("OpenCode TinyASR", message);
-  }) : null;
+  const nativeCapture = process && typeof process.Spawn === "function" ? createCapture(process, program) : null;
   let captureBusy = false;
   const pendingResults = new Map();
+  const recordings = new Map();
+  const deliveryTimers = new Map();
   let devices = [];
   let listingDevices = false;
   let deviceListFailed = false;
@@ -84,25 +98,15 @@ module.exports = plugin.defineWindow((ctx) => {
     return JSON.stringify([route.kind, route.server, route.directory, route.sessionId]);
   }
 
-  function clearPreview(task) {
-    task?.chunkConnection?.Disconnect();
-    if (task?.chunkConnection || task?.preview) composer.ClearGhostText?.();
-    if (task) task.chunkConnection = null;
-  }
-
   function cancel() {
     const task = active;
     active = null;
     if (task?.opening) clearTimeout(task.opening);
     if (task?.limit) clearTimeout(task.limit);
     if (task?.warmup) clearTimeout(task.warmup);
-    if (task?.weakInput) clearTimeout(task.weakInput);
-    task?.levelConnection?.Disconnect();
-    const streaming = Boolean(task?.chunkConnection);
     if (task?.capture) nativeCapture.cancel();
     else if (task?.mic) task.mic.Cancel();
-    clearPreview(task);
-    if (streaming || task?.phase === "decoding") clearEngine();
+
     if (!disposed) toolbar.Refresh();
   }
 
@@ -118,254 +122,154 @@ module.exports = plugin.defineWindow((ctx) => {
     engineKey = task.engineKey;
     engine = createEngine(process, program, task.language, message => {
       engine = null;
-      if (nativeCapture) {
-        if (active) { clearPreview(active); active.preview = null; }
-        if (!disposed) {
-          toolbar.Refresh();
-          settings.Refresh();
-          toast.Error("OpenCode TinyASR", message);
-        }
-      } else fail(message);
+      for (const entry of recordings.values()) entry.failed = true;
+      if (!disposed) {
+        toolbar.Refresh();
+        settings.Refresh();
+        toast.Error("OpenCode TinyASR", message);
+      }
     }, task);
     return engine;
   }
 
-  async function hostStart() {
-    if (active || installing || !composer.Active()) return;
-    const task = {
-      phase: "starting", route: routeKey(), language: selected().value,
-      auto: autoLanguage.Get(), paragraphs: paragraphs.Get(),
-      options: { glossary: glossaryPhrases(glossary.Get()), timings: timings.Get(),
-        programming: programming.Get() },
-      level: 0,
-    };
-    task.engineKey = JSON.stringify([task.language, task.auto, task.paragraphs]);
+  async function start() {
+    if (active || captureBusy || installing || disposed || !composer.Active()) return;
+    const task = { phase: "starting", route: routeKey(), capture: Boolean(nativeCapture) };
     active = task;
-    task.opening = setTimeout(() => {
-      if (active === task && task.phase === "starting") {
-        fail("The microphone did not open. Check the input device in Settings and try again.");
-      }
-    }, 10000);
     toolbar.Refresh();
-    try {
-      const mic = await audio.StartCaptureAsync({
-        deviceId: microphone.Get() || undefined,
-        sampleRate: 16000, channels: 1, format: "pcm16", maxSeconds: 180,
-      });
-      clearTimeout(task.opening);
-      task.opening = null;
-      if (active !== task) {
-        if (mic) mic.Cancel();
-        return;
-      }
-      if (!mic) throw new Error("Microphone unavailable");
-      task.mic = mic;
-      task.phase = "recording";
-      task.peak = 0;
-      task.weakInput = setTimeout(() => {
-        if (active !== task || task.phase !== "recording" || task.peak >= 0.008 || task.hasPreview) return;
-        task.quiet = true;
-        toolbar.Refresh();
-      }, 3000);
-      task.levelConnection = mic.Level.Connect(level => {
-        if (active !== task || task.phase !== "recording" || !Number.isFinite(level)) return;
-        task.peak = Math.max(task.peak, level);
-        if (task.quiet && task.peak >= 0.008) {
-          task.quiet = false;
-          toolbar.Refresh();
-        }
-        const step = Math.round(Math.sqrt(Math.max(0, Math.min(1, level))) * 12);
-        if (task.level === step) return;
-        task.level = step;
-        toolbar.Refresh();
-      });
-      task.limit = setTimeout(stop, 180000);
-      toolbar.Refresh();
-      // Give the host a frame to show the recording state before starting the model.
-      if (!task.auto && typeof composer.SetGhostText === "function" && mic.Chunks?.Connect) {
-        const worker = getEngine(task);
-        worker.startPreview(task.options, text => {
-          if (active !== task || task.phase !== "recording" || task.route !== routeKey()) return;
-          if (text) {
-            task.hasPreview = true;
-            if (task.quiet) {
-              task.quiet = false;
-              toolbar.Refresh();
-            }
-            composer.SetGhostText(text, { kind: "status" });
-          }
-          else composer.ClearGhostText();
-        });
-        task.chunkConnection = mic.Chunks.Connect(bytes => {
-          if (active === task && task.phase === "recording") worker.pushPreview(bytes);
-        });
-      } else if (!engine || engineKey !== task.engineKey) {
-        task.warmup = setTimeout(() => {
-          if (active !== task || task.phase !== "recording") return;
-          try { getEngine(task); }
-          catch { fail("Could not start the speech engine. Check the selected model in Settings."); }
-        }, 50);
-      }
-    } catch {
-      if (active === task) fail("Could not start recording. Check the input device in Settings and microphone access.");
-    }
-  }
-
-  async function nativeStart() {
-    if (active || captureBusy || installing || !composer.Active() || !nativeCapture) return;
-    const task = {
-      phase: "starting", route: routeKey(), language: selected().value,
+    Object.assign(task, {
+      language: selected().value,
       auto: autoLanguage.Get(), paragraphs: paragraphs.Get(),
-      options: { glossary: glossaryPhrases(glossary.Get()), timings: timings.Get(), programming: programming.Get() },
-      level: 0, capture: true,
-    };
+      options: { glossary: glossaryPhrases(glossary.Get()), programming: programming.Get() },
+    });
     task.engineKey = JSON.stringify([task.language, task.auto, task.paragraphs]);
-    active = task; toolbar.Refresh();
     task.opening = setTimeout(() => {
-      if (active === task && task.phase === "starting") { nativeCapture.cancel(); active = null; toolbar.Refresh(); }
+      if (active !== task || task.phase !== "starting") return;
+      active = null;
+      nativeCapture?.reset();
+      toolbar.Refresh();
+      toast.Error("OpenCode TinyASR", "Microphone did not open. Click Dictate to reconnect.");
     }, 10000);
     try {
-      await nativeCapture.start(microphone.Get(), {
-        chunk(bytes) {
-          if (active !== task || !task.preview) return;
-          try { task.preview.pushPreview(bytes); }
-          catch { clearPreview(task); task.preview = null; }
-        },
-        level(value) {
-          if (active !== task) return;
-          const level = Math.round(Math.sqrt(Math.max(0, Math.min(1, value))) * 12);
-          task.peak = Math.max(task.peak || 0, value);
-          if (task.level === level && !task.quiet) return;
-          if (task.peak >= 0.008) task.quiet = false;
-          task.level = level;
-          toolbar.Refresh();
-        },
-        failed() {
-          if (active !== task) return;
-          active = null;
-          clearTimeout(task.opening);
-          clearTimeout(task.weakInput);
-          clearPreview(task);
-          toolbar.Refresh();
-          toast.Error("OpenCode TinyASR", "Check microphone access and reselect the input in Settings.");
-        },
-        ended(bytes) {
-          if (active === task) void nativeStop(bytes);
-        },
-      });
-    } catch {
-      if (active === task) {
-        active = null;
-        clearTimeout(task.opening);
-        toolbar.Refresh();
-        toast.Error("OpenCode TinyASR", "Could not start recording.");
+      const device = microphone.Get();
+      if (nativeCapture) {
+        try {
+          await nativeCapture.start(device, {
+            failed() {
+              if (active === task) fail("Check microphone access and the selected input in Settings.");
+            },
+            ended(bytes) {
+              if (active === task) void stop(bytes);
+            },
+          });
+        } catch (error) {
+          if (disposed || active !== task) return;
+          // Never substitute a different microphone or reopen after capture began.
+          if (!error?.beforeStart || device || !audio?.StartCaptureAsync) throw error;
+          task.capture = false;
+        }
       }
+      if (!task.capture) {
+        const mic = await audio.StartCaptureAsync({
+          deviceId: device || undefined, sampleRate: 16000,
+          channels: 1, format: "pcm16", maxSeconds: 180,
+        });
+        if (active !== task) return mic?.Cancel();
+        if (!mic) throw new Error("Microphone unavailable");
+        task.mic = mic;
+        task.limit = setTimeout(stop, 180000);
+      }
+    } catch {
+      if (active === task) fail("Could not start recording. Check the microphone in Settings.");
       return;
     }
     if (active !== task) return;
     clearTimeout(task.opening);
     task.phase = "recording";
-    task.weakInput = setTimeout(() => {
-      if (active === task && !task.hasPreview && !(task.peak >= 0.008)) {
-        task.quiet = true;
-        toolbar.Refresh();
-      }
-    }, 3000);
     toolbar.Refresh();
-    if (typeof composer.SetGhostText !== "function") return;
-    try {
-      task.preview = getEngine(task);
-      task.preview.startPreview(task.options, text => {
-        if (active !== task || task.route !== routeKey()) return;
-        task.hasPreview = Boolean(text);
-        if (text) {
-          if (task.quiet) { task.quiet = false; toolbar.Refresh(); }
-          composer.SetGhostText(text, { kind: "status" });
-        } else composer.ClearGhostText();
-      });
-    } catch { task.preview = null; }
+    // Load weights after the first microphone frame. No audio goes to the model before Stop.
+    if (!engine) task.warmup = setTimeout(() => {
+      if (active !== task || engine) return;
+      try { getEngine(task); } catch { /* Stop retries with the complete recording. */ }
+    }, 50);
   }
 
-  function deliver(task, result) {
+  function deliver(task, result, attempt = 0) {
     if (disposed) return;
-    settings.Refresh();
-    toolbar.Refresh();
-    const target = task.route === routeKey() && composer.Active();
-    if (!target) { const list = pendingResults.get(task.route) || []; list.push({ task, result }); pendingResults.set(task.route, list); return; }
-    if (!result.text.trim()) return toast.Info("OpenCode TinyASR", "No speech detected.");
-    composer.Focus(); composer.InsertText(result.text);
-    if (task.options.timings && timings.Get()) {
-      timingEditor.SetText((result.words || []).map(word => word.start.toFixed(2) + "–" + word.end.toFixed(2) + " s  " + word.text).join("\n"));
-      settings.Refresh();
+    let inserted = false;
+    try {
+      if (task.route === routeKey() && composer.Active()) {
+        composer.Focus();
+        inserted = composer.InsertText(result.text) !== false;
+      }
+    } catch {}
+    if (!inserted) {
+      const list = pendingResults.get(task.route) || [];
+      list.push({ task, result, attempt: attempt + 1 });
+      pendingResults.set(task.route, list);
+      if (task.route === routeKey() && attempt < 5 && !deliveryTimers.has(task.route)) {
+        deliveryTimers.set(task.route, setTimeout(() => {
+          deliveryTimers.delete(task.route);
+          if (!disposed && routeKey() === task.route) flushPending();
+        }, 400));
+      }
+      return;
     }
   }
 
-  async function nativeStop(completed) {
+  function transcribe(task, bytes) {
+    const entry = { bytes, failed: false };
+    recordings.set(task, entry);
+    try {
+      if (engine?.busy?.() && engineKey !== task.engineKey) throw new Error("Another model is busy");
+      getEngine(task).submit(bytes, result => {
+        if (disposed || recordings.get(task) !== entry) return;
+        if (!result.text.trim()) {
+          entry.failed = true;
+          toast.Info("OpenCode TinyASR", "No speech detected. Retry or discard this recording.");
+        } else {
+          recordings.delete(task);
+          deliver(task, result);
+        }
+        settings.Refresh();
+        toolbar.Refresh();
+      }, task.options);
+    } catch {
+      entry.failed = true;
+      toast.Error("OpenCode TinyASR", "Transcription failed. Retry while this window is open.");
+    }
+    toolbar.Refresh();
+  }
+
+  async function stop(completed) {
     const task = active;
-    if (!task || task.phase !== "recording" || !nativeCapture) return;
-    const stopped = completed instanceof Uint8Array ? completed : nativeCapture.stop();
+    if (!task || task.phase !== "recording") return;
     active = null;
     captureBusy = true;
-    clearTimeout(task.weakInput);
-    clearPreview(task);
+    clearTimeout(task.warmup);
+    clearTimeout(task.limit);
     toolbar.Refresh();
     try {
-      const bytes = await stopped;
+      const bytes = completed instanceof Uint8Array ? completed :
+        task.capture ? await nativeCapture.stop() : await task.mic.StopAsync();
+      task.mic = null;
       if (disposed) return;
-      captureBusy = false; toolbar.Refresh();
-      if (!bytes.length) return toast.Error("OpenCode TinyASR", "No audio was captured. Check the input device.");
-      getEngine(task).submit(bytes, result => deliver(task, result), task.options);
-      toolbar.Refresh();
+      captureBusy = false;
+      if (!bytes.length) {
+        toolbar.Refresh();
+        return toast.Error("OpenCode TinyASR", "No audio was captured. Check the input device.");
+      }
+      transcribe(task, bytes);
     } catch { captureBusy = false; toolbar.Refresh(); toast.Error("OpenCode TinyASR", "Could not read the recording."); }
   }
 
-  async function hostStop() {
-    const task = active;
-    if (!task || task.phase !== "recording") return;
-    clearTimeout(task.limit);
-    if (task.warmup) clearTimeout(task.warmup);
-    if (task.weakInput) clearTimeout(task.weakInput);
-    clearPreview(task);
-    task.levelConnection?.Disconnect();
-    task.levelConnection = null;
-    task.phase = "decoding";
-    toolbar.Refresh();
-    try {
-      const bytes = await task.mic.StopAsync();
-      task.mic = null;
-      if (active !== task) return;
-      if (!bytes?.length) return fail("No audio was captured. Check the input device.");
-      getEngine(task).submit(bytes, result => {
-        if (active !== task) return;
-        active = null;
-        toolbar.Refresh();
-        if (task.route !== routeKey() || !composer.Active()) return;
-        if (!result.text.trim()) return toast.Info("OpenCode TinyASR", "No speech detected.");
-        if (task.options.timings && timings.Get()) {
-          timingEditor.SetText((result.words || []).map(word =>
-            word.start.toFixed(2) + "–" + word.end.toFixed(2) + " s  " + word.text).join("\n"));
-          settings.Refresh();
-        }
-        composer.Focus();
-        composer.InsertText(result.text);
-        if (task.auto) {
-          const used = languages.find(item => item.value === result.language);
-          if (used) toast.Info("OpenCode TinyASR", "Transcribed in " + used.label + ".");
-        }
-      }, task.options);
-    } catch {
-      if (active === task) fail("Could not read the recording. Try again.");
-    }
-  }
-
-  const start = nativeCapture ? nativeStart : hostStart;
-  const stop = nativeCapture ? nativeStop : hostStop;
-
   function flushPending() {
+    if (disposed) return;
     const list = pendingResults.get(routeKey());
     if (!list) return;
     pendingResults.delete(routeKey());
-    for (const item of list) deliver(item.task, item.result);
+    for (const item of list) deliver(item.task, item.result, item.attempt);
+    toolbar.Refresh();
   }
 
   async function install() {
@@ -375,12 +279,15 @@ module.exports = plugin.defineWindow((ctx) => {
     settings.Refresh();
     toolbar.Refresh();
     try {
-      const result = await process.RunAsync({
-        program, args: ["install", requested.value], timeout: 240,
-      });
-      if (disposed) return;
-      if (!result.ok) throw new Error("Install failed");
+      if (!installed.has(requested.pack)) {
+        const result = await process.RunAsync({
+          program, args: ["install", requested.value], timeout: 240,
+        });
+        if (disposed) return;
+        if (!result.ok) throw new Error("Install failed");
+      }
       clearEngine();
+      installed.add(requested.pack);
       preference.Set(requested.value);
       toast.Success("OpenCode TinyASR", requested.label + " is ready.");
     } catch {
@@ -401,7 +308,6 @@ module.exports = plugin.defineWindow((ctx) => {
       return;
     }
     option.Set(Boolean(checked));
-    if (option === timings && !checked) timingEditor.SetText("");
     settings.Refresh();
     toolbar.Refresh();
   }
@@ -412,13 +318,13 @@ module.exports = plugin.defineWindow((ctx) => {
     entries: [
       { id: "language", title: "Dictation language", keywords: "speech model Persian English auto" },
       { id: "microphone", title: "Microphone", keywords: "audio device recording" },
-      { id: "glossary", title: "Transcript options", keywords: "glossary paragraphs timestamps" },
+      { id: "glossary", title: "Transcript options", keywords: "glossary paragraphs programming" },
     ],
     render: () => ui.col({ w: "full", gap: 12, pad: 16 }, [
       ui.text("Dictation language", { size: 16, weight: "semibold" }),
       ui.text("Active: " + selectedLabel(), { size: 13 }),
       ui.select({
-        w: "full", value: choice.value, options: languages.map(item => ({value: item.value, label: item.label})),
+        w: "full", value: choice.value, options: languageOptions(),
         disabled: installing || captureBusy || Boolean(active) || Boolean(engine?.busy?.()),
         onChange: event => {
           const option = languages.find(item => item.value === event.value);
@@ -426,13 +332,13 @@ module.exports = plugin.defineWindow((ctx) => {
           settings.Refresh();
         },
       }),
-      ui.text("Model size: " + Math.round(choice.size / 1000000) + " MB. Installed models work offline.",
+      ui.text(installed.has(choice.pack) ? "Available offline" : "Download: " + Math.round(choice.size / 1000000) + " MB",
         { size: 12, wrap: true, color: "text-weak" }),
-      ui.button({ text: installing ? "Installing…" : "Install and use", variant: "primary",
+      ui.button({ text: installing ? "Preparing…" : installed.has(choice.pack) ? "Set default" : "Install and use", variant: "primary",
         disabled: installing || captureBusy || Boolean(active) || Boolean(engine?.busy?.()), loading: installing, onPress: install }),
       ui.checkbox({
         text: "Automatically detect the language",
-        description: "Use installed model packs. Short or uncertain recordings use the selected language.",
+        description: "One language per recording. Short or uncertain speech uses " + selected().label + ".",
         checked: autoLanguage.Get(), onChange: event => setOption(autoLanguage, event.checked),
       }),
       ui.text("Microphone", { size: 16, weight: "semibold" }),
@@ -453,7 +359,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ui.text("Glossary", { size: 16, weight: "semibold" }),
       ui.checkbox({
         text: "Persian programming terms",
-        description: "Use common English spellings for Persian dictation. Custom aliases take priority.",
+        description: "Prioritize technical terms in Persian and use English spellings. Custom aliases take priority.",
         checked: programming.Get(), onChange: event => setOption(programming, event.checked),
       }),
       ui.text("One hint or spoken => written alias per line. Up to 32 lines, 100 characters each.", { size: 12, wrap: true }),
@@ -461,13 +367,19 @@ module.exports = plugin.defineWindow((ctx) => {
         placeholder: "e.g. OpenCode" }),
       ui.checkbox({ text: "Format longer transcripts into paragraphs", checked: paragraphs.Get(),
         onChange: event => setOption(paragraphs, event.checked) }),
-      ui.checkbox({ text: "Show word timings for the last transcript", checked: timings.Get(),
-        onChange: event => setOption(timings, event.checked) }),
-      timings.Get() && timingEditor.Text()
-        ? ui.field({ editor: timingEditor, w: "full", h: 150, multiline: true, readOnly: true, dir: "ltr" })
-        : null,
     ]),
   });
+
+  // Some compact hosts omit the native spinner. Animate the label too, only while waiting.
+  let pulse, frame = 0;
+  function waitingLabel(title) {
+    if (!pulse) pulse = setTimeout(() => {
+      pulse = null;
+      frame = (frame + 1) % 3;
+      if (!disposed) toolbar.Refresh();
+    }, 250);
+    return title.replace(/…$/, ["…", ".", ".."][frame]);
+  }
 
   const toolbar = ctx.AddSlot({
     id: "dictation", at: "composer.toolbar",
@@ -475,49 +387,74 @@ module.exports = plugin.defineWindow((ctx) => {
       const starting = active?.phase === "starting";
       const recording = active?.phase === "recording";
       const busy = installing || captureBusy || Boolean(active && !recording && !starting);
-      // OpenCode disables loading buttons. Keep the primary action clickable.
-      const withSpinner = (action, text) => ui.row({ gap: 4, align: "center" }, [
-        action,
-        ui.button({ text, label: text, size: "small", variant: "ghost", loading: true, disabled: true }),
-      ]);
-      if (starting && nativeCapture) return withSpinner(ui.button({
-        text: "Cancel", label: "Cancel microphone startup", size: "small", variant: "ghost",
-        disabled: false, loading: false, onPress: cancel,
-      }), "Opening mic…");
+      // Loading disables the main button. A separate action can start another recording.
+      if (!active && !busy) {
+        const route = routeKey();
+        const pending = pendingResults.get(route);
+        const waiting = pending?.some(item => item.attempt <= 5);
+        const decoding = Array.from(recordings).some(([task, entry]) => !entry.failed && task.route === route);
+        if (waiting || decoding) {
+          const text = waiting ? "Inserting…" : "Transcribing…";
+          return ui.row({ gap: 4, align: "center" }, [
+            ui.button({ text: waitingLabel(text), label: text, loading: true, disabled: true, size: "small", variant: "ghost" }),
+            ui.button({ icon: "waveform", label: "Dictate", help: "Start another recording",
+              size: "small", variant: "ghost", onPress: start }),
+          ]);
+        }
+      }
       const title = recording ? "Stop" : captureBusy ? "Stopping…" : active?.phase === "decoding" ? "Transcribing…" :
         starting ? "Opening mic…" : installing ? "Installing…" : "Dictate";
       const button = ui.button({
-        icon: recording ? "stop" : "waveform", text: props.compact && !starting && !busy ? undefined : title,
+        icon: recording ? "stop" : starting || busy ? undefined : "waveform",
+        text: starting || busy ? waitingLabel(title) : props.compact && !active ? undefined : title,
         label: title, help: recording ? "Stop and insert text" : "OpenCode TinyASR · " + selectedLabel(),
         size: "small", variant: recording ? "danger" : "ghost",
-        disabled: busy, loading: starting || busy, onPress: recording ? stop : starting ? cancel : start,
+        disabled: busy || starting, loading: starting || busy, onPress: recording ? stop : start,
       });
-      if (!active) return !busy && engine?.busy?.() ? withSpinner(button, "Transcribing…") : button;
+      if (!active) {
+        if (busy) return button;
+        const route = routeKey();
+        if (pendingResults.has(route)) return ui.row({ gap: 4 }, [button,
+          ui.button({ text: "Insert transcript", size: "small", onPress: flushPending })]);
+        for (const [task, entry] of recordings) {
+          if (!entry.failed || task.route !== route) continue;
+          return ui.row({ gap: 4 }, [button,
+            ui.button({ text: "Retry", size: "small", onPress: () => {
+              if (recordings.get(task) === entry && !engine?.busy?.()) transcribe(task, entry.bytes);
+            } }),
+            ui.button({ text: "Discard", size: "small", onPress: () => {
+              if (recordings.get(task) === entry) recordings.delete(task);
+              toolbar.Refresh();
+            } })]);
+        }
+        return button;
+      }
       return ui.row({ gap: 4, align: "center" }, [
         button,
         ui.button({ text: "Cancel", size: "small", variant: "ghost", onPress: cancel }),
-        ...(recording ? [ui.progressBar({ w: 42, h: 4, value: active.level, max: 12, help: "Microphone level" })] : []),
-        ...(recording && active.quiet ? [ui.text("Low input", { size: 12, color: "text-weak" })] : []),
       ]);
     },
   });
   app.RouteChanged.Connect(() => {
     if (active && active.route !== routeKey()) {
-      if (active.capture && active.phase === "recording") void nativeStop();
+      if (active.phase === "recording") void stop();
       else cancel();
     }
     flushPending();
+    toolbar.Refresh();
     setTimeout(() => { if (!disposed) flushPending(); }, 150);
-    if (timingEditor.Text()) {
-      timingEditor.SetText("");
-      settings.Refresh();
-    }
   });
   ctx.Disposing.Connect(() => {
     disposed = true;
+    clearTimeout(pulse);
+    for (const timer of deliveryTimers.values()) clearTimeout(timer);
+    deliveryTimers.clear();
+    recordings.clear();
+    pendingResults.clear();
     cancel();
     clearEngine();
     nativeCapture?.close();
   });
   void listDevices();
+  void listInstalled();
 });
