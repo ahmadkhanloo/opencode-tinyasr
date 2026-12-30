@@ -12,6 +12,7 @@ module.exports = function createEngine(process, program, language, onError, opti
   let closed = false;
   let buffer = "";
   let pending = null;
+  const queue = [];
   let preview = null;
   let deadline = setTimeout(() => fail("The speech engine did not finish loading."), 15000);
 
@@ -20,6 +21,7 @@ module.exports = function createEngine(process, program, language, onError, opti
     closed = true;
     clearTimeout(deadline);
     pending = null;
+    queue.length = 0;
     preview = null;
     worker.Kill();
   }
@@ -71,6 +73,7 @@ module.exports = function createEngine(process, program, language, onError, opti
   }
 
   function send() {
+    if (!pending && queue.length) pending = queue.shift();
     if (!ready || !pending || !pending.bytes) return;
     const bytes = pending.bytes;
     pending.bytes = null;
@@ -118,6 +121,7 @@ module.exports = function createEngine(process, program, language, onError, opti
         pending = null;
         clearTimeout(deadline);
         callback(result);
+        send();
       }
     }
   });
@@ -141,9 +145,10 @@ module.exports = function createEngine(process, program, language, onError, opti
       sendPreview();
     },
     submit(bytes, done, options = {}) {
-      if (closed || pending) throw new Error("Engine unavailable");
+      if (closed) throw new Error("Engine unavailable");
       preview = null;
-      pending = { bytes, done, options };
+      queue.push({ bytes, done, options });
+      if (!pending) pending = queue.shift();
       send();
     },
   };

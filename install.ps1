@@ -31,7 +31,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Persian model setup failed.' }
 & $installedEngine install-extras
 if ($LASTEXITCODE -ne 0) { throw 'Language detection and paragraph model setup failed.' }
 
-foreach ($name in @('init.js','engine.js','catalog.js','plugin.toml')) {
+foreach ($name in @('init.js','engine.js','capture.js','catalog.js','plugin.toml')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $plugin
 }
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tinyasr::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Files, Models, SAMPLE_RATE, Transcription};
 
+mod capture;
 mod glossary;
 
 const ROOT: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models";
@@ -472,6 +473,7 @@ fn main() -> Result<()> {
         .ok_or("Invalid model catalog")?;
     let packs: Vec<Pack> = serde_json::from_str(catalog)?;
     match command.as_str() {
+        "capture" => capture::run(),
         "install" => {
             let pack = find_pack(&packs, &language)?;
             std::fs::create_dir_all(&root)?;

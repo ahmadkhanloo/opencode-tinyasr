@@ -20,11 +20,11 @@ Open **Settings → OpenCode TinyASR**, select a language or writing variant and
 
 The selected language or writing variant is used by default. Enable **Automatically detect the language** when your installed packs offer at least two spoken languages. Short or uncertain recordings use the selected language. To use Persian as the fallback, select **Persian** and click **Install and use** again after adding another pack. When a language has more than one script, you can select the script you prefer as the fallback. Mixed-language speech uses a single recognition language for the whole recording.
 
-Audio stays on the device and is passed in memory to the speech engine. Model installation downloads weights from Hugging Face. The OpenCode Desktop 2.6.7 plugin API provides audio samples after **Stop**, when the transcript becomes available.
+Audio stays on the device. The plugin keeps a small local capture helper ready, but opens the selected microphone only after **Dictate** is clicked. Audio is passed in memory to the speech engine. Model installation downloads weights from Hugging Face. This keeps recording independent from model startup and allows the next recording to begin while an earlier transcript is still queued.
 
 ### Live preview
 
-Live preview needs an OpenCode build that exposes `AudioCaptureHandle.Chunks` (contract 1.24). The release provides an optional source patch for OpenCode 2.6.7. See [Preview host](docs/preview-host.md) for the build steps. OpenCode 2.6.7 Stable provides dictation after **Stop**.
+The independent helper supplies live chunks while recording, so stock OpenCode can show temporary text without waiting for **Stop**. A patched host exposing `AudioCaptureHandle.Chunks` is still supported for compatibility. See [Preview host](docs/preview-host.md) for the optional host patch.
 
 With the patched host, select a language manually and click **Dictate** to see temporary text in the composer. **Stop** inserts the final transcript. **Cancel** clears the preview. Auto language detection runs on the full recording after **Stop**.
 

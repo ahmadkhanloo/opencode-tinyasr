@@ -78,3 +78,19 @@ test("resumes preview with recent audio after worker backpressure", () => {
     engine.close();
   }
 });
+
+test("queues a second recording while the first is transcribing", () => {
+  let output; const writes = []; const done = [];
+  const worker = { Output: { Connect(fn) { output = fn; } }, Exited: { Connect() {} }, WriteBytes(bytes) { writes.push(Buffer.from(bytes)); return true; }, Kill() {} };
+  const engine = createEngine({ Spawn: () => worker }, "engine.exe", "fa", assert.fail);
+  try {
+    output("stdout", "READY\n");
+    engine.submit(new Uint8Array([1, 0]), result => done.push(result));
+    engine.submit(new Uint8Array([2, 0]), result => done.push(result));
+    assert.equal(writes.length, 2);
+    output("stdout", '{"text":"one","language":"fa"}\n');
+    assert.deepEqual([...writes.at(-1)], [2, 0]);
+    output("stdout", '{"text":"two","language":"fa"}\n');
+    assert.deepEqual(done.map(item => item.text), ["one", "two"]);
+  } finally { engine.close(); }
+});

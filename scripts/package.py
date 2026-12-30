@@ -23,7 +23,7 @@ files = [
     root / name
     for name in (
         "README.md", "LICENSE", "install.ps1", "plugin.toml", "init.js",
-        "engine.js", "catalog.js", "Cargo.toml", "Cargo.lock",
+        "engine.js", "capture.js", "catalog.js", "Cargo.toml", "Cargo.lock",
         "models/fa.tzf.gz", "models/silero_vad.onnx.gz", "models/tinylid.bin.gz", "models/tinypar.tpar.gz",
     )
 ]
