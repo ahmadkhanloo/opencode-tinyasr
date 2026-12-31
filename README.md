@@ -1,5 +1,7 @@
 # OpenCode TinyASR
 
+![Illustration of speech turning into text](docs/tinyasr-cover.png)
+
 Local speech-to-text for the OpenCode Desktop composer on Windows x64. Dictation uses Telegram's TinyASR models. Persian is included and selected by default.
 
 OpenCode TinyASR is an independent plugin and is unaffiliated with the OpenCode team.
